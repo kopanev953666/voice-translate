@@ -183,9 +183,61 @@ def blocks_to_markdown(blocks: list[tuple[str, object]]) -> str:
 
 @dataclass
 class UnfinishedRead:
-    running: bool             # Claude is writing right now
+    running: bool             # Claude is writing right now (or waits for an answer to its question card)
     text: str = ""            # Markdown of the current turn's text so far ("" when nothing yet)
     status: str = OK          # NO_CLAUDE / HIDDEN / FAILED when nothing could be read
+    question: bool = False    # the turn ends with a question card (Claude asks, offers options, waits)
+
+
+# Claude Code question card: a group with this class inside the feed; its text pieces are the question,
+# its option buttons hold the option title and its explanation as text pieces.
+CARD_CLASS = "epitaxy-approval-card"
+OPTION_CLASS = "epitaxy-answer-option"
+
+
+def card_markdown(question: list[str], options: list[tuple[str, str]]) -> str:
+    """A question card as Markdown: the question, then each option as «- **title** — explanation»."""
+    parts = join_runs(question)
+    items = []
+    for title, note in options:
+        title, note = (title or "").strip(), (note or "").strip()
+        if title:
+            items.append(f"- **{title}** — {note}" if note else f"- **{title}**")
+        elif note:
+            items.append(f"- {note}")
+    if items:
+        parts.append("\n".join(items))
+    return "\n\n".join(parts)
+
+
+def _classes(el) -> list[str]:
+    return (el.CurrentClassName or "").split()
+
+
+def _card_text(s, card) -> str:
+    question: list[str] = []
+    options: list[tuple[str, str]] = []
+    for k in s.children(card):
+        role = (k.CurrentAriaRole or "")
+        if k.CurrentControlType == UIA_BUTTON:
+            if OPTION_CLASS not in _classes(k):
+                continue                  # «Другое», «Пропустить», «Отправить» — Claude's own interface words
+            pieces = [(d.CurrentName or "").strip() for d in s.children(k)
+                      if (d.CurrentAriaRole or "") == "description"]
+            pieces = [p for p in pieces if p]
+            if pieces:
+                options.append((pieces[0], " ".join(pieces[1:])))
+            else:
+                options.append(((k.CurrentName or "").strip(), ""))
+        elif role == "description":
+            question.append(k.CurrentName or "")
+        elif role == "code":
+            question.append(f"`{_text_of(s, k)}`")
+        elif k.CurrentControlType == UIA_GROUP:
+            text = _text_of(s, k)
+            if text:
+                question.append(text)
+    return card_markdown(question, options)
 
 
 _CONTENT_ROLES = ("description", "list", "heading", "table", "code", "blockquote", "paragraph")
@@ -254,6 +306,12 @@ def _prose_in(s, el, depth: int = 0) -> list[tuple[str, object]]:
     """Blocks of every prose box inside `el`, in screen order."""
     if depth > 12:
         return []
+    try:
+        if CARD_CLASS in _classes(el):
+            text = _card_text(s, el)
+            return [("p", text)] if text.strip() else []
+    except Exception:
+        pass
     if _is_prose_box(s, el):
         return _box_blocks(s, el)
     out: list[tuple[str, object]] = []
@@ -276,9 +334,11 @@ def read_unfinished() -> UnfinishedRead:
             running = s.stop_button_visible(root)
             if not running:               # nothing being written: the finished reply is read the usual way
                 return UnfinishedRead(False)
+            # an open question card keeps the Stop button visible; an answered card leaves the window
+            question = s.question_card(root) is not None
             saved = s.scroll_to_end(root)
             try:
-                return UnfinishedRead(True, _turn_text(s, root))
+                return UnfinishedRead(True, _turn_text(s, root), question=question)
             finally:
                 s.restore_scroll(saved)
     except Exception:
@@ -386,6 +446,22 @@ class _Session:
             el = found.GetElement(i)
             try:
                 if (el.CurrentAriaRole or "") == "feed":
+                    return el
+            except Exception:
+                continue
+        return None
+
+    def question_card(self, root):
+        """The question card Claude shows in a Claude Code session while it waits for an answer, or None."""
+        feed = self.feed(root)
+        if feed is None:
+            return None
+        found = feed.FindAll(TREE_SCOPE_DESCENDANTS,
+                             self.uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY, UIA_GROUP))
+        for i in range(found.Length - 1, -1, -1):
+            el = found.GetElement(i)
+            try:
+                if CARD_CLASS in _classes(el):
                     return el
             except Exception:
                 continue

@@ -55,6 +55,7 @@ def titled(translations: list[str], previous: bool) -> str:
 
 MSG_PARTIAL = ("Claude ещё пишет — переведено то, что уже написано (без жирного и ссылок). "
                "Нажмите RU ещё раз, чтобы дополнить")
+MSG_QUESTION = "Claude задаёт вопрос и ждёт ответа — переведены вопрос и варианты ответа"
 
 
 def split_blocks(markdown: str) -> list[str]:
@@ -136,7 +137,8 @@ class ReplyService:
         if len(self._partial_cache) > 400:
             self._partial_cache.clear()
         used = getattr(translator, "last_used", "") or getattr(translator, "name", "")
-        footer = " · ".join(x for x in (MSG_PARTIAL, f"Переводчик: {used}" if used else "") if x)
+        note = MSG_QUESTION if getattr(part, "question", False) else MSG_PARTIAL
+        footer = " · ".join(x for x in (note, f"Переводчик: {used}" if used else "") if x)
         result = "\n\n".join(out)
         self.post(lambda: self.window().show_translation(result, footer))
         return True
