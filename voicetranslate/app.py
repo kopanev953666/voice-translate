@@ -430,6 +430,7 @@ FG = "#e8eaed"
 MUTED = "#9aa0a6"
 ERR = "#ff7b72"
 OK = "#7ee787"
+WARN = "#f2cc60"         # something failed, but the program coped
 
 
 WELCOME_MS = 20000         # the start message: long enough to read it and note the keys
@@ -540,6 +541,14 @@ class StatusWindow:
             # "info" during a job (e.g. «Подождите…»): the progress message comes back after it
             self._set(text)
             self._schedule_hide(2500 if self._progress else 4000)
+
+    def show_notice(self, title: str, text: str) -> None:
+        """Something did not work but the program coped (e.g. another voice reads): a yellow title, the reason,
+        the same rules as errors — WELCOME_MS, waits under the mouse, a click closes. A job in progress is kept."""
+        self.line2.config(fg=FG)
+        self._set(title, l2=text, l3=CLOSE_HINT, title_fg=WARN)
+        self._schedule_hide(WELCOME_MS)
+        self._hold_if_pointer_inside()
 
     def show_welcome(self, title: str, lines: list[str], hint: str, ms: int = WELCOME_MS) -> None:
         """The message at program start: stays WELCOME_MS, and does not go away while the mouse is over it."""
@@ -1209,6 +1218,7 @@ class App:
         from .translate import make_translator
         from .insert import get_clipboard_text
         self.speaker = Speaker(get_settings=lambda: self.controller.settings, post=self.post,
+                               alert=lambda title, text: self.status.show_notice(title, text),
                                notify=self._speech_note)
         self._reply_window = None
         self._update_window: UpdateWindow | None = None

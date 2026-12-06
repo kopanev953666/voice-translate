@@ -58,6 +58,40 @@ GOOGLE_TTS = "https://translate.google.com/translate_tts"
 
 MSG_OFFLINE = "Нет связи с голосовыми сервисами Microsoft и Google — читаю голосом Windows"
 MSG_GOOGLE = "Голос Microsoft не отвечает — читаю голосом Google"
+TITLE_MS_FAILED = "Голос Microsoft не сработал"
+TITLE_ONLINE_FAILED = "Онлайн-голоса не сработали"
+
+
+def voice_failure_reason(e: BaseException) -> str:
+    """Why an online voice did not work, in plain words for the user."""
+    import re
+    name = type(e).__name__
+    text = str(e)
+    if isinstance(e, TimeoutError) or "no audio" in text.lower() or name == "NoAudioReceived":
+        return f"сервис не прислал звук за {MS_FIRST_AUDIO} секунд"
+    status = getattr(e, "status", None)
+    if not isinstance(status, int):
+        m = re.search(r"HTTP (\d{3})", text)
+        status = int(m.group(1)) if m else None
+    if isinstance(status, int):
+        if status in (401, 403):
+            return f"сервис отклонил запрос (код {status}) — обычно так бывает, когда сервис меняет правила доступа"
+        if status == 429:
+            return "сервис ограничил число запросов (код 429) — повторите позже"
+        return f"сервис ответил ошибкой (код {status})"
+    if isinstance(e, (ConnectionError, OSError)) or name in (
+            "ClientConnectorError", "ClientConnectionError", "ServerDisconnectedError", "WebSocketError",
+            "ConnectionClosedBeforeAudio", "ClientOSError"):
+        return "нет связи с сервисом — проверьте интернет, VPN или прокси"
+    return f"непредвиденная ошибка ({name})"
+
+
+class OnlineVoiceError(Exception):
+    """Neither Microsoft nor Google read the text; the reasons for both."""
+
+    def __init__(self, ms_reason: str, google_reason: str):
+        super().__init__(f"Microsoft: {ms_reason}; Google: {google_reason}")
+        self.ms_reason, self.google_reason = ms_reason, google_reason
 
 # SAPI wants the Windows language id (LCID, hex) of the voice
 LCID = {"ru": "419", "en": "409", "de": "407", "fr": "40C", "es": "C0A", "it": "410", "uk": "422",
@@ -215,26 +249,35 @@ def synthesize_google(text: str, lang: str, path: str) -> None:
 
 class OnlineVoice:
     """Microsoft first; when it does not answer — Google, and Microsoft rests for MS_PAUSE seconds.
-    `on_switch()` is called (from a worker thread) the first time Google reads instead of Microsoft."""
+    `on_switch(reason)` is called (from a worker thread) when Google reads instead of Microsoft: `reason` says why
+    Microsoft just failed, or is "" while Microsoft is resting after an earlier failure.
+    When Google fails too, OnlineVoiceError carries both reasons."""
 
     def __init__(self, ms=None, google=None, clock=time.monotonic):
         self.ms = ms or synthesize
         self.google = google or synthesize_google
         self.clock = clock
         self.ms_down_until = 0.0
-        self.on_switch: Callable[[], None] = lambda: None
+        self.ms_reason = ""
+        self.on_switch: Callable[[str], None] = lambda reason: None
 
     def __call__(self, text: str, voice: str, rate: int, path: str) -> None:
         lang = voice.split("-")[0]
+        fresh = ""
         if self.clock() >= self.ms_down_until:
             try:
                 self.ms(text, voice, rate, path)
                 return
             except Exception as e:
-                log.warning("Microsoft voice did not answer (%s), switching to Google", type(e).__name__)
+                log.warning("Microsoft voice did not answer (%s: %s), switching to Google", type(e).__name__, e)
                 self.ms_down_until = self.clock() + MS_PAUSE
-        self.on_switch()
-        self.google(text, lang, path)
+                self.ms_reason = fresh = voice_failure_reason(e)
+        self.on_switch(fresh)
+        try:
+            self.google(text, lang, path)
+        except Exception as e:
+            log.warning("Google voice failed too (%s: %s)", type(e).__name__, e)
+            raise OnlineVoiceError(self.ms_reason or "не отвечал", voice_failure_reason(e)) from e
 
 
 class _Mci:
@@ -279,6 +322,7 @@ class _NeuralRun:
         self.done = threading.Event()
         self.user_stopped = False
         self.fallback_pending = False
+        self.error: BaseException | None = None     # why the online voice failed (for the message to the user)
         self.files: queue.Queue = queue.Queue(maxsize=2)
         self.dir = tempfile.mkdtemp(prefix="vt-tts-")
 
@@ -307,6 +351,7 @@ class _NeuralRun:
                 self.synth(piece, self.voice, self.rate, path)
             except Exception as e:
                 log.warning("neural voice failed on piece %d: %s", i, e)
+                self.error = e
                 self._put(("fail", i))
                 return
             if not self._put(("file", path)):
@@ -358,6 +403,17 @@ class _NeuralRun:
             pass
 
 
+def offline_reason_text(error: BaseException | None) -> str:
+    """The pop-up text when no online voice worked and the Windows voice reads."""
+    if isinstance(error, OnlineVoiceError):
+        why = f"Голос Microsoft: {error.ms_reason}.\nГолос Google: {error.google_reason}."
+    elif error is not None:
+        why = f"Причина: {voice_failure_reason(error)}."
+    else:
+        why = "Причина: не удалось воспроизвести звук."
+    return f"{why}\nЧитаю голосом Windows — он звучит менее естественно."
+
+
 def _remove(path: str) -> None:
     try:
         os.remove(path)
@@ -369,13 +425,16 @@ def _remove(path: str) -> None:
 
 class Speaker:
     """Call speak/stop/speaking from the Tk thread. `post(fn, *args)` runs fn on the Tk thread;
-    `notify(text)` shows a short note to the user (called on the Tk thread)."""
+    `notify(text)` shows a short note to the user (called on the Tk thread); `alert(title, text)` — a pop-up with
+    the reason when an online voice did not work (Tk thread)."""
 
     def __init__(self, get_settings: Callable[[], object] | None = None,
-                 post: Callable | None = None, notify: Callable[[str], None] | None = None):
+                 post: Callable | None = None, notify: Callable[[str], None] | None = None,
+                 alert: Callable[[str, str], None] | None = None):
         self._settings = get_settings or (lambda: None)
         self._post = post or (lambda fn, *a: fn(*a))
         self._notify = notify or (lambda text: None)
+        self._alert = alert or (lambda title, text: None)
         self.windows = WindowsVoice()
         self.online = OnlineVoice()
         self._run: _NeuralRun | None = None
@@ -397,10 +456,13 @@ class Speaker:
                          on_fail=lambda rest: self._post(self._fallback, run, rest, lang), synth=self.online)
         noted = []
 
-        def switched():                     # Google reads instead of Microsoft: say so once per reading
+        def switched(reason: str = ""):     # Google reads instead of Microsoft: say so once per reading
             if not noted:
                 noted.append(True)
                 self._post(self._note_if_current, run, MSG_GOOGLE)
+                if reason:                  # Microsoft has just failed (not only resting): a pop-up with the reason
+                    self._post(self._alert_if_current, run, TITLE_MS_FAILED,
+                               f"Причина: {reason}.\nЧитаю голосом Google Переводчика.")
         self.online.on_switch = switched
         self._run = run
         run.start()
@@ -409,11 +471,16 @@ class Speaker:
         if self._run is run and not run.user_stopped:
             self._notify(text)
 
+    def _alert_if_current(self, run, title: str, text: str) -> None:
+        if self._run is run and not run.user_stopped:
+            self._alert(title, text)
+
     def _fallback(self, run: _NeuralRun, rest: str, lang: str) -> None:
         if self._run is not run or run.user_stopped:   # the user started or stopped something meanwhile
             return
         self._run = None
         self._notify(MSG_OFFLINE)
+        self._alert(TITLE_ONLINE_FAILED, offline_reason_text(run.error))
         self._speak_windows(rest, lang)
 
     def _speak_windows(self, text: str, lang: str) -> None:
