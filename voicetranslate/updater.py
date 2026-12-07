@@ -26,6 +26,13 @@ DOWNLOAD_PREFIX = f"https://github.com/{REPO}/releases/download/"
 HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "VoiceTranslate-updater"}
 TIMEOUT = 20                  # seconds for the version check (GitHub sometimes answers slowly); runs in the background
 CHECK_DELAY_MS = 10_000       # after start, so the check never slows the program down
+CHECK_EVERY = 24 * 3600 // 5  # seconds: while the program runs, look again five times a day (every 4 h 48 min)
+CHECK_TICK_MS = 30 * 60_000   # how often the program asks "is a check due?" (wall clock: sleep is counted)
+
+
+def check_due(last: float | None, now: float, every: float = CHECK_EVERY) -> bool:
+    """A periodic check is due: never checked yet, `every` seconds have passed, or the clock went back."""
+    return last is None or now - last >= every or now < last
 MAX_SIZE = 300 * 1024 * 1024  # an installer larger than this is not ours
 
 MSG_NO_NETWORK = "Не удалось связаться с GitHub — проверьте интернет и повторите позже"

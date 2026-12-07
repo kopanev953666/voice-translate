@@ -987,7 +987,8 @@ class SettingsWindow:
         self.update_var = tk.BooleanVar(value=s.update_check)
         upd = ttk.Frame(f)
         upd.grid(row=self._row, column=0, columnspan=2, sticky="w", pady=(2, 0))
-        ttk.Checkbutton(upd, text="Проверять обновления при запуске (GitHub)", variable=self.update_var).pack(
+        ttk.Checkbutton(upd, text="Проверять обновления (GitHub): при запуске и 5 раз в сутки",
+                        variable=self.update_var).pack(
             side="left")
         self.update_btn = ttk.Button(upd, text="Проверить сейчас", command=self._check_now)
         self.update_btn.pack(side="left", padx=(10, 0))
@@ -1225,6 +1226,7 @@ class App:
         self._update_window: UpdateWindow | None = None
         self._update = None            # the newer release found on GitHub (updater.Update)
         self._updating = False
+        self._last_update_check: float | None = None     # time.time() of the last automatic check
         self.replies = ReplyService(
             get_settings=lambda: self.controller.settings, post=self.post, window_getter=self.reply_window,
             make_translator=make_translator, get_clipboard=get_clipboard_text)
@@ -1463,8 +1465,23 @@ class App:
         self.status.show_welcome("Voice Translate запущен", welcome_lines(s),
                                  "Окно закроется само через 20 секунд. Наведите мышь — подождёт, щёлкните — закроется")
         from . import updater
-        if s.update_check and autostart.is_frozen():     # from the source code there is nothing to update
-            self.root.after(updater.CHECK_DELAY_MS, lambda: self.check_updates())
+        if autostart.is_frozen():                         # from the source code there is nothing to update
+            self.root.after(updater.CHECK_DELAY_MS, self._auto_update_check)
+
+    def _auto_update_check(self) -> None:
+        """At start and then five times a day while the program runs (setting update_check; off — never).
+        Not while an offer is on screen or an update is being downloaded."""
+        import time
+        from . import updater
+        self.root.after(updater.CHECK_TICK_MS, self._auto_update_check)
+        if not self.controller.settings.update_check or self._updating:
+            return
+        if self._update_window is not None and self._update_window.visible:
+            return
+        now = time.time()
+        if updater.check_due(self._last_update_check, now):
+            self._last_update_check = now
+            self.check_updates()
 
     # --- updates from GitHub ---
     def check_updates(self, report: Callable[[str, bool], None] | None = None) -> None:
