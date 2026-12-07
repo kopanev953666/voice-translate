@@ -77,11 +77,35 @@ def pick_reply(articles: list[dict]) -> tuple[str, int | None]:
     return OK, last
 
 
+SCREEN = "screen"     # from pick_feed_actions only: the reply has no Copy button, read its text from the screen
+
+
+def previous_turn_span(items: list[str]) -> tuple[int, int] | None:
+    """(start, end) — the feed items strictly between the user's last two messages: Claude's previous turn.
+    None when the user has written no message."""
+    users = [i for i, k in enumerate(items) if k == "user"]
+    if not users:
+        return None
+    return (users[-2] if len(users) > 1 else -1), users[-1]
+
+
 def pick_feed_actions(items: list[str], running: bool) -> tuple[str, int | None]:
     """Claude Code feed, in screen order. Each item: "reply" (a Claude reply), "actions" (a reply's actions:
-    the hidden button or its toolbar) or "other". The actions after the last reply belong to it."""
+    the hidden button or its toolbar), "user" (the user's message) or "other". The actions after the last reply
+    belong to it. While Claude writes, the reply to translate is the previous turn's: its actions lie between the
+    user's last two messages. Some replies have no actions at all — then (SCREEN, None), never an older reply's."""
     replies = [i for i, k in enumerate(items) if k == "reply"]
     actions = [i for i, k in enumerate(items) if k == "actions"]
+    if running:
+        span = previous_turn_span(items)
+        if span is not None:
+            start, end = span
+            if not any(i > end for i in actions):     # no finished reply in the turn being written
+                inside = [i for i in actions if start < i < end]
+                if inside:
+                    return PREVIOUS, inside[-1]
+                if any(start < i < end for i in replies):
+                    return SCREEN, None
     if not actions:
         return (STREAMING if running else NO_REPLY), None
     if running or (replies and replies[-1] > actions[-1]):
@@ -126,6 +150,8 @@ def is_stop_name(name: str) -> bool:
 
 _JOIN_AFTER = "([«“\"'/-"
 _JOIN_BEFORE = ".,;:!?)]»”\"'…/-%"
+_SENTENCE_END = ".!?:…"           # a piece ending like this ends its paragraph
+_CLOSING = "»”\"')]*`"
 
 
 def join_runs(runs: list[str]) -> list[str]:
@@ -141,6 +167,8 @@ def join_runs(runs: list[str]) -> list[str]:
         if paras and (paras[-1][-1:].isspace() or run[:1].isspace() or run[:1] in _JOIN_BEFORE
                       or paras[-1][-1:] in _JOIN_AFTER):
             paras[-1] += run
+        elif paras and paras[-1].rstrip().rstrip(_CLOSING)[-1:] not in _SENTENCE_END:
+            paras[-1] += " " + run        # a quoted or bold word inside a sentence: «The private» + «Оплаты»
         else:
             paras.append(run)
     return [p.strip() for p in paras if p.strip()]
@@ -359,11 +387,7 @@ def _turn_text(s, root) -> str:
                     start = i + 1
             except Exception:
                 continue
-        for el in items[start:]:
-            if (el.CurrentAriaRole or "") == "description":    # a short note Claude wrote between steps
-                blocks.append(("p", el.CurrentName or ""))
-            else:
-                blocks += _prose_in(s, el)
+        return _span_text(s, items[start:])
     else:                         # chat: the reply that is still being written
         arts = s.articles(root)
         if arts and arts[-1][1]["content"]:
@@ -371,6 +395,20 @@ def _turn_text(s, root) -> str:
             if not blocks:        # chat replies may hold their text in classed boxes
                 blocks = [("p", _text_of(s, k)) for k in s.children(arts[-1][0])
                           if k.CurrentControlType != UIA_TOOLBAR]
+    return blocks_to_markdown(blocks)
+
+
+def _span_text(s, elements) -> str:
+    """Markdown of the text Claude wrote in these feed items (screen order)."""
+    blocks: list[tuple[str, object]] = []
+    for el in elements:
+        try:
+            if (el.CurrentAriaRole or "") == "description":    # a short note Claude wrote between steps
+                blocks.append(("p", el.CurrentName or ""))
+            else:
+                blocks += _prose_in(s, el)
+        except Exception:
+            continue
     return blocks_to_markdown(blocks)
 
 
@@ -439,6 +477,13 @@ class _Session:
             return is_claude_heading(heading)
         return any(k.CurrentControlType == UIA_GROUP for k in kids)
 
+    @staticmethod
+    def is_user_article(kids) -> bool:
+        """The user's own message: its screen-reader heading names the user («Вы сказали: …»). Messages without
+        a heading (the reply being written, «context cleared») are neither."""
+        heading = next((k.CurrentName for k in kids if (k.CurrentAriaRole or "") == "heading"), "")
+        return bool(heading) and not is_claude_heading(heading)
+
     def feed(self, root):
         found = root.FindAll(TREE_SCOPE_DESCENDANTS,
                              self.uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY, UIA_GROUP))
@@ -480,8 +525,11 @@ class _Session:
                 elif self._is_reveal_button(el):
                     kind = "actions"
                 elif (el.CurrentAriaRole or "") == "article":
-                    if self.is_reply_article(self.children(el)):
+                    kids = self.children(el)
+                    if self.is_reply_article(kids):
                         kind = "reply"
+                    elif self.is_user_article(kids):
+                        kind = "user"
                 elif ct == UIA_GROUP:
                     # the newest reply keeps its actions (toolbar or the hidden button) inside a wrapper group
                     found = self._loose_actions(el)
@@ -719,6 +767,18 @@ def _read_from_feed(s, root, feed, count: int = 1) -> ReplyRead:
         log.info("feed read: newest reply without actions after waiting: %s; items: %s",
                  newest_reply_without_actions(kinds), " ".join(k[0] for k in kinds))   # r=reply a=actions o=other
     status, idx = pick_feed_actions(kinds, running)
+    if status == SCREEN:
+        # the previous turn's reply has no Copy button: read it from the screen, never take an older reply
+        start, end = previous_turn_span(kinds)
+        # from the turn's first reply on: before it are status rows and the feed's screen-reader hint
+        first = next((i for i in range(start + 1, end) if kinds[i] == "reply"), start + 1)
+        text = _span_text(s, s.children(feed)[first:end])
+        log.info("feed read: previous reply without actions, read from the screen (%d characters); items: %s",
+                 len(text), " ".join(k[0] for k in kinds))
+        if text.strip():
+            return ReplyRead(OK, text, f"screen|{kinds.count('reply')}|{len(text)}", previous=True,
+                             texts=[text], plain=True)
+        return ReplyRead(STREAMING)
     if not running and newest_reply_without_actions(kinds):
         text = _turn_text(s, root)
         if text.strip():

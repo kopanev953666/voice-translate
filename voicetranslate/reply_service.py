@@ -27,6 +27,7 @@ MAX_CHARS = 20000          # longer replies are cut (free translators would refu
 
 MSG_PREVIOUS = "Claude ещё пишет новый ответ — это перевод предыдущего"
 MSG_PLAIN = ("последний ответ прочитан с экрана: у него ещё не было кнопки «Копировать» — без жирного и ссылок; нажмите RU ещё раз через пару секунд для полного вида")
+MSG_PLAIN_PREVIOUS = "ответ прочитан с экрана: у него в окне Claude нет кнопки «Копировать» — без жирного и ссылок"
 MSG_READING = "Читаю ответ Claude…"
 MSG_FEWER = "на экране нашлось ответов: {found} из {asked}"
 # titles over each reply when several are translated at once, from the newest back
@@ -158,7 +159,7 @@ class ReplyService:
         texts = r.texts or [r.text]
         notes = [MSG_PREVIOUS] if r.previous else []
         if getattr(r, "plain", False):
-            notes.append(MSG_PLAIN)
+            notes.append(MSG_PLAIN_PREVIOUS if r.previous else MSG_PLAIN)
         if len(texts) < asked:
             notes.append(MSG_FEWER.format(found=len(texts), asked=asked))
         self._translate_and_show(texts, auto, note=" · ".join(notes), previous=r.previous)
