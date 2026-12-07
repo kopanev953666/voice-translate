@@ -66,7 +66,7 @@ class Settings:
     tts_engine: str = "neural"        # "neural" (Microsoft neural voices, internet) | "windows" (SAPI, offline)
     tts_voice: str = "female"         # "female" | "male" (neural voice)
     tts_rate: int = 0                 # percent faster than normal (neural voice)
-    reply_count: int = 1              # how many last Claude replies the bar button translates (1..3)
+    reply_count: int = 0              # how many last Claude replies the bar button translates (1..3); 0 — auto
     installed_version: str = ""       # version of the installed .exe that last ran (see after_install)
     update_check: bool = True         # look for a newer version on GitHub once at start
     update_skip: str = ""             # a version the user chose to skip («Пропустить эту версию»)
@@ -83,6 +83,9 @@ def after_install(s: Settings, version: str) -> Settings | None:
     # default, so it becomes 1 once — a choice made later is kept
     if _version_tuple(s.installed_version) < (1, 0, 27) and s.reply_count == 2:
         changes["reply_count"] = 1
+    # 1.0.32: automatic count is the new default; a saved 1 is the old default and becomes auto once
+    if _version_tuple(s.installed_version) < (1, 0, 32) and changes.get("reply_count", s.reply_count) == 1:
+        changes["reply_count"] = 0
     return replace(s, **changes)
 
 

@@ -43,7 +43,8 @@ WHISPER_MODELS = {"base": "base — быстрая, ~150 МБ",
 VOICES = {"neural:female": "Естественный, женский (Microsoft, нужен интернет)",
           "neural:male": "Естественный, мужской (Microsoft, нужен интернет)",
           "windows:female": "Голос Windows (без интернета, звучит менее естественно)"}
-REPLY_COUNTS = {1: "Последний ответ", 2: "Два последних ответа", 3: "Три последних ответа"}
+REPLY_COUNTS = {0: "Авто: короткие ответы — до пяти, длинный — один", 1: "Последний ответ",
+                2: "Два последних ответа", 3: "Три последних ответа"}
 RATES = {-20: "Медленнее", 0: "Обычная", 20: "Быстрее", 40: "Ещё быстрее"}
 TRANSLATORS = {"auto": "Авто: Яндекс, если есть ключ, иначе бесплатный",
                "yandex": "Только Яндекс (нужен ключ)",
@@ -997,7 +998,7 @@ class SettingsWindow:
 
         section("Перевод ответов Claude (без расхода лимита Claude)")
         self.count_var, count_cb = combo(list(REPLY_COUNTS.values()),
-                                         REPLY_COUNTS.get(s.reply_count, REPLY_COUNTS[1]))
+                                         REPLY_COUNTS.get(s.reply_count, REPLY_COUNTS[0]))
         row("Кнопка 💬 переводит", count_cb, "Сколько последних ответов Claude переводить за одно нажатие")
         self.reply_auto_var = tk.BooleanVar(value=s.reply_auto)
         ttk.Checkbutton(f, text="Переводить каждый ответ Claude автоматически", variable=self.reply_auto_var).grid(
@@ -1132,7 +1133,7 @@ class SettingsWindow:
             tts_engine=voice.split(":")[0],
             tts_voice=voice.split(":")[1],
             tts_rate=self._key_of(RATES, self.rate_var.get(), 0),
-            reply_count=self._key_of(REPLY_COUNTS, self.count_var.get(), 1),
+            reply_count=self._key_of(REPLY_COUNTS, self.count_var.get(), 0),
         )
 
     def save(self) -> None:

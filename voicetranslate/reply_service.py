@@ -31,16 +31,18 @@ MSG_PLAIN_PREVIOUS = "ответ прочитан с экрана: у него �
 MSG_READING = "Читаю ответ Claude…"
 MSG_FEWER = "на экране нашлось ответов: {found} из {asked}"
 # titles over each reply when several are translated at once, from the newest back
-TITLES = ("Последний ответ", "Предпоследний ответ", "Третий ответ с конца")
+TITLES = ("Последний ответ", "Предпоследний ответ", "Третий ответ с конца", "Четвёртый ответ с конца",
+          "Пятый ответ с конца")
 TITLE_LAST_FINISHED = "Последний законченный ответ"
 
 
 def reply_count(s) -> int:
-    """How many last replies the bar button translates (setting reply_count, 1..3)."""
+    """How many last replies the bar button translates (setting reply_count, 1..3); 0 — automatically
+    (reply_reader.AUTO: several short replies, a long one alone)."""
     try:
-        return max(1, min(3, int(getattr(s, "reply_count", 1))))
+        return max(0, min(3, int(getattr(s, "reply_count", 0))))
     except (TypeError, ValueError):
-        return 1
+        return 0
 
 
 def titled(translations: list[str], previous: bool) -> str:
@@ -160,7 +162,7 @@ class ReplyService:
         notes = [MSG_PREVIOUS] if r.previous else []
         if getattr(r, "plain", False):
             notes.append(MSG_PLAIN_PREVIOUS if r.previous else MSG_PLAIN)
-        if len(texts) < asked:
+        if asked and len(texts) < asked:
             notes.append(MSG_FEWER.format(found=len(texts), asked=asked))
         self._translate_and_show(texts, auto, note=" · ".join(notes), previous=r.previous)
 

@@ -113,6 +113,39 @@ def pick_feed_actions(items: list[str], running: bool) -> tuple[str, int | None]
     return OK, actions[-1]
 
 
+AUTO = 0              # count for read_last_reply: short replies — up to AUTO_MAX of them, a long one — alone
+AUTO_MAX = 5
+SHORT_CHARS = 350     # a short reply: at most this long and at most SHORT_SENTENCES sentences, no code block
+SHORT_SENTENCES = 2
+
+
+def is_short(text: str) -> bool:
+    """A reply of one or two sentences."""
+    import re
+    t = (text or "").strip()
+    if not t or len(t) > SHORT_CHARS or "```" in t:
+        return False
+    parts = [p for p in re.split(r"(?<=[.!?…])\s+|\n+", t) if re.search(r"[^\W\d_]", p)]
+    return len(parts) <= SHORT_SENTENCES
+
+
+def auto_reads(first: "ReplyRead", read_back, limit: int = AUTO_MAX) -> list["ReplyRead"]:
+    """AUTO: the newest reply, and while it and the ones before it are short, the earlier ones too (up to
+    `limit` in all). read_back(k) reads the reply k steps before the newest, or None when there is none.
+    Oldest first."""
+    reads = [first]
+    if first.status != OK or not is_short(first.text):
+        return reads
+    seen = {first.text}
+    for back in range(1, limit):
+        r = read_back(back)
+        if r is None or r.status != OK or not is_short(r.text) or r.text in seen:
+            break
+        seen.add(r.text)
+        reads.insert(0, r)
+    return reads
+
+
 def last_n(indices: list[int], upto: int, count: int) -> list[int]:
     """The last `count` of `indices` that are not after `upto`, oldest first."""
     return [i for i in indices if i <= upto][-max(1, count):]
@@ -726,12 +759,15 @@ def _read_last_reply(s, root, count: int) -> ReplyRead:
             return ReplyRead(HIDDEN)
         return ReplyRead(status)
     finished = [i for i, a in enumerate(arts) if a[1]["content"] and a[1]["toolbar"]]
-    reads = []
-    for i in last_n(finished, idx, count):
+
+    def read(i):
         el, _info, toolbar = arts[i]
-        reads.append(_copy_from_toolbar(s, toolbar, f"{el.CurrentName}|{len(arts)}",
-                                        previous=status == PREVIOUS))
-    return _combine(reads)
+        return _copy_from_toolbar(s, toolbar, f"{el.CurrentName}|{len(arts)}", previous=status == PREVIOUS)
+
+    if count == AUTO:
+        pos = finished.index(idx)
+        return _combine(auto_reads(read(idx), lambda k: read(finished[pos - k]) if pos - k >= 0 else None))
+    return _combine([read(i) for i in last_n(finished, idx, count)])
 
 
 def _combine(reads: list[ReplyRead]) -> ReplyRead:
@@ -776,21 +812,45 @@ def _read_from_feed(s, root, feed, count: int = 1) -> ReplyRead:
         log.info("feed read: previous reply without actions, read from the screen (%d characters); items: %s",
                  len(text), " ".join(k[0] for k in kinds))
         if text.strip():
-            return ReplyRead(OK, text, f"screen|{kinds.count('reply')}|{len(text)}", previous=True,
-                             texts=[text], plain=True)
+            screen = ReplyRead(OK, text, f"screen|{kinds.count('reply')}|{len(text)}", previous=True,
+                               texts=[text], plain=True)
+            if count != AUTO:
+                return screen
+            older = [i for i, k in enumerate(kinds) if k == "actions" and i < start]
+            base = len(older) - 1          # ordinal (among all actions) of the newest reply before this turn
+            return _combine(auto_reads(screen, lambda k: _copy_nth(s, feed, base - k + 1, "feed|older", True)))
         return ReplyRead(STREAMING)
     if not running and newest_reply_without_actions(kinds):
         text = _turn_text(s, root)
         if text.strip():
-            older = _copy_feed(s, feed, items, kinds, idx, count - 1, "feed|older", False)                 if count > 1 and idx is not None else []
             screen = ReplyRead(OK, text, f"screen|{kinds.count('reply')}|{len(text)}", plain=True)
+            if count == AUTO:
+                if idx is None:
+                    return _combine([screen])
+                base = [i for i, k in enumerate(kinds) if k == "actions"].index(idx)
+                return _combine(auto_reads(screen, lambda k: _copy_nth(s, feed, base - k + 1, "feed|older", False)))
+            older = _copy_feed(s, feed, items, kinds, idx, count - 1, "feed|older", False)                 if count > 1 and idx is not None else []
             return _combine(older + [screen])
     if idx is None:
         log.info("feed read: %s; items: %s", status, " ".join(k[0] for k in kinds))
         return ReplyRead(status)
     previous = status == PREVIOUS
     rid = f"feed|{kinds.count('reply')}|{(items[idx][0].CurrentName or '')[:80]}"
+    if count == AUTO:
+        o = [i for i, k in enumerate(kinds) if k == "actions"].index(idx)
+        first = _copy_nth(s, feed, o, rid, previous)
+        return _combine(auto_reads(first, lambda k: _copy_nth(s, feed, o - k, "feed|older", previous)))
     return _combine(_copy_feed(s, feed, items, kinds, idx, count, rid, previous))
+
+
+def _copy_nth(s, feed, ordinal: int, rid: str, previous: bool) -> ReplyRead | None:
+    """Press Copy of the `ordinal`-th reply actions in the feed; None when there is no such reply."""
+    if ordinal < 0:
+        return None
+    toolbar = _open_actions(s, feed, ordinal)
+    if toolbar is None:
+        return ReplyRead(FAILED)
+    return _copy_from_toolbar(s, toolbar, rid, previous)
 
 
 def _copy_feed(s, feed, items, kinds, idx, count: int, rid: str, previous: bool) -> list[ReplyRead]:
