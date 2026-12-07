@@ -123,6 +123,29 @@ def translate_lines(lines: list[str], translate: TranslateFn, limit: int = CHUNK
     return out
 
 
+WORD = re.compile(r"[^\W\d_]{2,}")
+SENTENCE_END = re.compile(r"(?<=[.!?…])\s+")
+COPIED_RUN = 4          # this many source words in a row, unchanged in the result: that part was not translated
+MAX_REDO = 40           # lines translated again per reply, at most
+
+
+def untranslated(src: str, done: str, run: int = COPIED_RUN) -> bool:
+    """The translator sent back part of the line as it was: `run` words in a row of the source appear unchanged.
+    Google does this now and then for some sentences of a long request."""
+    words = WORD.findall(MARKER.sub(" ", src))
+    if len(words) < run:
+        return False
+    grams = {tuple(words[i:i + run]) for i in range(len(words) - run + 1)}
+    out = WORD.findall(MARKER.sub(" ", done))
+    return any(tuple(out[i:i + run]) in grams for i in range(len(out) - run + 1))
+
+
+def translate_by_sentence(line: str, translate: TranslateFn) -> str:
+    """The line again, one sentence per request: short requests come back translated."""
+    parts = [p for p in SENTENCE_END.split(line.strip()) if p]
+    return " ".join(translate(p) if LETTER.search(MARKER.sub("", p)) else p for p in parts)
+
+
 def translate_markdown(md: str, translate: TranslateFn, limit: int = CHUNK) -> str:
     """Translate a Markdown reply; `translate(text)` translates plain text (may be called several times)."""
     blocks = split_blocks(md.replace("\r\n", "\n"))
@@ -138,6 +161,11 @@ def translate_markdown(md: str, translate: TranslateFn, limit: int = CHUNK) -> s
         bodies = [line[len(p):] for p, line in zip(prefixes, lines)]
         prepared = [protect_inline(body, codes) for body in bodies]
         translated = translate_lines(prepared, translate, limit)
+        redo = 0
+        for i, (plain, done) in enumerate(zip(prepared, translated)):
+            if done is not plain and redo < MAX_REDO and untranslated(plain, done):
+                redo += 1
+                translated[i] = translate_by_sentence(plain, translate)
         final = []
         for prefix, src, plain, done in zip(prefixes, bodies, prepared, translated):
             fixed = fix_marks(plain, done) if done is not plain else done
