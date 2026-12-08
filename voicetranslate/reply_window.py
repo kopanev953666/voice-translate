@@ -113,6 +113,15 @@ class ReplyWindow:
         self.text.tag_configure("muted", foreground=MUTED)
         self.text.tag_configure("error", foreground=ERR)
         self.text.bind("<Key>", lambda e: "break" if e.keysym not in ("Up", "Down", "Prior", "Next") else None)
+        # The window never takes the keyboard focus (Claude keeps it), so Ctrl+C cannot reach it:
+        # the selection is copied by the header button or the right-click menu.
+        self.text.bind("<<Selection>>", lambda e: self._update_copy_label())
+        self.text.bind("<Button-3>", self._context_menu)
+        self.menu = tk.Menu(w, tearoff=0)
+        self.menu.add_command(label="Копировать выделенное", command=self._copy_selection)
+        self.menu.add_command(label="Копировать всё", command=self._copy_all)
+        self.menu.add_separator()
+        self.menu.add_command(label="Выделить всё", command=self._select_all)
         for wid in (head, self.title, self.footer, sb, self.text):
             self._wheel_scrolls_text(wid)
 
@@ -298,16 +307,56 @@ class ReplyWindow:
         self.show()
 
     # --- buttons ---
+    def _selected(self) -> str:
+        try:
+            return self.text.get("sel.first", "sel.last")
+        except Exception:          # no selection
+            return ""
+
+    def _copy_label(self) -> str:
+        return "Копировать выделенное" if self._selected().strip() else "Копировать"
+
+    def _update_copy_label(self) -> None:
+        if self.copy_btn.cget("text") != "Скопировано":
+            self.copy_btn.config(text=self._copy_label())
+
     def _copy(self) -> None:
-        if not self.markdown:
+        """The header button: the selected text if there is one, otherwise the whole translation."""
+        if self._selected().strip():
+            self._copy_selection()
+        else:
+            self._copy_all()
+
+    def _copy_selection(self) -> None:
+        self._put_in_clipboard(self._selected())
+
+    def _copy_all(self) -> None:
+        self._put_in_clipboard(self.markdown)
+
+    def _put_in_clipboard(self, text: str) -> None:
+        if not text.strip():
             return
         try:
             self.root.clipboard_clear()
-            self.root.clipboard_append(self.markdown)
+            self.root.clipboard_append(text)
             self.copy_btn.config(text="Скопировано")
-            self.root.after(1500, lambda: self.copy_btn.config(text="Копировать"))
+            self.root.after(1500, lambda: self.copy_btn.config(text=self._copy_label()))
         except Exception:
             log.exception("copy failed")
+
+    def _select_all(self) -> None:
+        self.text.tag_add("sel", "1.0", "end-1c")
+        self._update_copy_label()
+
+    def _context_menu(self, e):
+        has_sel = bool(self._selected().strip())
+        self.menu.entryconfigure(0, state="normal" if has_sel else "disabled")
+        self.menu.entryconfigure(1, state="normal" if self.markdown else "disabled")
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.menu.grab_release()
+        return "break"
 
     def speak_now(self) -> None:
         if not self.markdown:
